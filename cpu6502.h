@@ -26,15 +26,10 @@ public:
     };
 
     void Reset();
-    void IRQ();
-    void NMI();
-    void RequestNMI() { nmiPending = true; }
-    void SetIRQLine(bool level) { irqLine = level; }
-    void Clock();
+    void Step();
+    void PollInterrupts(bool nmiLine, bool irqLevel);
 
-    bool InstructionComplete() const { return cyclesRemaining == 0; }
-    bool irqSampled = false;
-    bool nmiSampled = false;
+    bool InstructionComplete() const { return true; }
 
     u8 fetched = 0;
     u16 addrAbs = 0;
@@ -44,15 +39,20 @@ public:
     
     void SaveState(StateWriter& w) const;
     void LoadState(StateReader& r);
+    void SaveExtra(StateWriter& w) const;
+    void LoadExtra(StateReader& r);
     
 
 private:
     Bus* bus = nullptr;
-    bool nmiPending = false;
-    bool irqLine = false;
+    bool needNmi = false, prevNeedNmi = false, prevNmiLine = false;
+    bool irqLine = false, runIrq = false, prevRunIrq = false;
 
     u8 Read(u16 addr);
     void Write(u16 addr, u8 data);
+    void Tick();
+    void Interrupt(bool brk);
+    void Branch(bool cond);
 
     u8 GetFlag(Flags f) const { return (status & f) ? 1 : 0; }
     void SetFlag(Flags f, bool v) { if (v) status |= f; else status &= ~f; }

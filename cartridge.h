@@ -32,6 +32,8 @@ public:
 
     void SaveState(StateWriter& w) const;
     void LoadState(StateReader& r);
+    void SaveTiming(StateWriter& w) const { if (mapper) mapper->SaveTiming(w); }
+    void LoadTiming(StateReader& r) { if (mapper) mapper->LoadTiming(r); }
 
     std::string lastError;
 

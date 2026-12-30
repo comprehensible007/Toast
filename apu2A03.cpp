@@ -209,6 +209,11 @@ void Apu2A03::Reset()
     frameIrq = false;
     cpuCycle = 0;
     frameSeqCounter = 0;
+    frameStep = 0;
+    dmcDmaRequested = false;
+    dmcReqPending = false;
+    frameWriteDelay = -1;
+    frameNewValue = 0;
     sampleCycleAccum = 0.0;
     ringWrite = 0; ringRead = 0;
     InitFilters();
@@ -265,11 +270,10 @@ void Apu2A03::CpuWrite(u16 addr, u8 data)
         dmc.irqPending = false;
         break;
     case 0x4017:
-        frameMode5Step = (data >> 7) & 1;
+        frameNewValue = data;
+        frameWriteDelay = (cpuCycle & 1) ? 3 : 4;
         frameIrqInhibit = (data >> 6) & 1;
         if (frameIrqInhibit) frameIrq = false;
-        frameSeqCounter = 0;
-        if (frameMode5Step) { ClockQuarterFrame(); ClockHalfFrame(); }
         break;
     default: break;
     }
@@ -306,30 +310,42 @@ void Apu2A03::ClockHalfFrame()
 
 void Apu2A03::ClockFrameSequencer()
 {
+    static const long long stepCycles[2][6] = {
+        { 7457, 14913, 22371, 29828, 29829, 29830 },
+        { 7457, 14913, 22371, 29829, 37281, 37282 }
+    };
+    static const int stepType[2][6] = {
+        { 1, 3, 1, 0, 3, 0 },
+        { 1, 3, 1, 0, 3, 0 }
+    };
+
     frameSeqCounter++;
-    if (!frameMode5Step)
+
+    if (frameSeqCounter == stepCycles[frameMode5Step ? 1 : 0][frameStep])
     {
-        static const long long s[4] = { 7457,14913,22371,29829 };
-        if (frameSeqCounter == s[0] || frameSeqCounter == s[1] || frameSeqCounter == s[2] || frameSeqCounter == s[3])
+        int type = stepType[frameMode5Step ? 1 : 0][frameStep];
+        if (!frameMode5Step && frameStep >= 3 && !frameIrqInhibit) frameIrq = true;
+        if (type & 1) ClockQuarterFrame();
+        if (type & 2) ClockHalfFrame();
+        frameStep++;
+        if (frameStep == 6)
         {
-            ClockQuarterFrame();
-            if (frameSeqCounter == s[1] || frameSeqCounter == s[3]) ClockHalfFrame();
-            if (frameSeqCounter == s[3])
-            {
-                if (!frameIrqInhibit) frameIrq = true;
-                frameSeqCounter = 0;
-            }
+            frameStep = 0;
+            frameSeqCounter = 0;
         }
     }
-    else
+
+    if (frameWriteDelay > 0)
     {
-        static const long long s[5] = { 7457,14913,22371,29829,37281 };
-        if (frameSeqCounter == s[0] || frameSeqCounter == s[1] || frameSeqCounter == s[2] || frameSeqCounter == s[4])
+        frameWriteDelay--;
+        if (frameWriteDelay == 0)
         {
-            ClockQuarterFrame();
-            if (frameSeqCounter == s[1] || frameSeqCounter == s[4]) ClockHalfFrame();
+            frameWriteDelay = -1;
+            frameMode5Step = (frameNewValue >> 7) & 1;
+            frameStep = 0;
+            frameSeqCounter = 0;
+            if (frameMode5Step) { ClockQuarterFrame(); ClockHalfFrame(); }
         }
-        if (frameSeqCounter == s[4]) frameSeqCounter = 0;
     }
 }
 
@@ -337,7 +353,7 @@ void Apu2A03::ClockDmc()
 {
     if (dmc.timer == 0)
     {
-        dmc.timer = dmc.rate;
+        dmc.timer = dmc.rate - 1;
 
         if (!dmc.silence)
         {
@@ -372,23 +388,33 @@ void Apu2A03::ClockDmc()
         dmc.timer--;
     }
 
-    if (!dmc.bufferHasValue && dmc.bytesRemaining > 0)
+    if (!dmc.bufferHasValue && dmc.bytesRemaining > 0 && !dmcDmaRequested)
     {
-        if (bus) dmc.sampleBuffer = bus->CpuRead(dmc.currentAddress);
-        dmc.bufferHasValue = true;
-        dmc.currentAddress = (dmc.currentAddress == 0xFFFF) ? 0x8000 : (dmc.currentAddress + 1);
-        dmc.bytesRemaining--;
-        if (dmc.bytesRemaining == 0)
+        if (dmcReqPending) { dmcReqPending = false; dmcDmaRequested = true; }
+        else dmcReqPending = true;
+    }
+    else dmcReqPending = false;
+}
+
+void Apu2A03::DmcDmaDone(u8 value)
+{
+    dmcDmaRequested = false;
+    if (dmc.bufferHasValue || dmc.bytesRemaining == 0) return;
+
+    dmc.sampleBuffer = value;
+    dmc.bufferHasValue = true;
+    dmc.currentAddress = (dmc.currentAddress == 0xFFFF) ? 0x8000 : (dmc.currentAddress + 1);
+    dmc.bytesRemaining--;
+    if (dmc.bytesRemaining == 0)
+    {
+        if (dmc.loop)
         {
-            if (dmc.loop)
-            {
-                dmc.currentAddress = dmc.sampleAddress;
-                dmc.bytesRemaining = dmc.sampleLength;
-            }
-            else if (dmc.irqEnabled)
-            {
-                dmc.irqPending = true;
-            }
+            dmc.currentAddress = dmc.sampleAddress;
+            dmc.bytesRemaining = dmc.sampleLength;
+        }
+        else if (dmc.irqEnabled)
+        {
+            dmc.irqPending = true;
         }
     }
 }
@@ -451,8 +477,34 @@ void Apu2A03::LoadState(StateReader& r)
     triangle.LoadState(r); noise.LoadState(r); dmc.LoadState(r);
     frameMode5Step = r.Bool(); frameIrqInhibit = r.Bool(); frameIrq = r.Bool();
     cpuCycle = r.S64(); frameSeqCounter = r.S64();
+    {
+        static const long long stepCycles[2][6] = {
+            { 7457, 14913, 22371, 29828, 29829, 29830 },
+            { 7457, 14913, 22371, 29829, 37281, 37282 }
+        };
+        frameStep = 0;
+        while (frameStep < 6 && stepCycles[frameMode5Step ? 1 : 0][frameStep] <= frameSeqCounter) frameStep++;
+        if (frameStep >= 6) { frameStep = 0; frameSeqCounter = 0; }
+        frameWriteDelay = -1;
+        dmcDmaRequested = false;
+        dmcReqPending = false;
+    }
     sampleCycleAccum = r.F64();
     hpPrevIn1 = r.F64(); hpPrevOut1 = r.F64();
     hpPrevIn2 = r.F64(); hpPrevOut2 = r.F64();
     lpPrevOut = r.F64();
+}
+
+void Apu2A03::SaveExtra(StateWriter& w) const
+{
+    w.U8((u8)frameStep); w.U8((u8)(frameWriteDelay + 1)); w.U8(frameNewValue);
+    w.Bool(dmcDmaRequested); w.Bool(dmcReqPending);
+}
+
+void Apu2A03::LoadExtra(StateReader& r)
+{
+    frameStep = r.U8() % 6;
+    frameWriteDelay = (int)r.U8() - 1;
+    frameNewValue = r.U8();
+    dmcDmaRequested = r.Bool(); dmcReqPending = r.Bool();
 }

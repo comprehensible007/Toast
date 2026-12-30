@@ -22,15 +22,21 @@ public:
     bool IrqRequested() const { return frameIrq || dmc.irqPending; }
     bool FrameIrqFlag() const { return frameIrq; }
     bool DmcIrqFlag() const { return dmc.irqPending; }
+    bool DmcDmaPending() const { return dmcDmaRequested; }
+    u16  DmcDmaAddress() const { return dmc.currentAddress; }
+    void DmcDmaDone(u8 value);
 
     void SaveState(StateWriter& w) const;
     void LoadState(StateReader& r);
+    void SaveExtra(StateWriter& w) const;
+    void LoadExtra(StateReader& r);
 
     static constexpr size_t kRingSize = 1 << 14;
     int16_t ringBuffer[kRingSize]{};
     std::atomic<size_t> ringWrite{ 0 };
     std::atomic<size_t> ringRead{ 0 };
     static constexpr double kSampleRate = 44100.0;
+    void SetRateAdjust(double ratio) { cyclesPerSample = 1789773.0 / kSampleRate * ratio; }
 
 private:
     struct Envelope
@@ -182,6 +188,11 @@ private:
     bool frameIrq = false;
     long long cpuCycle = 0;
     long long frameSeqCounter = 0;
+    int frameStep = 0;
+    bool dmcDmaRequested = false;
+    bool dmcReqPending = false;
+    int frameWriteDelay = -1;
+    u8 frameNewValue = 0;
 
     double sampleCycleAccum = 0.0;
     double cyclesPerSample = 1789773.0 / kSampleRate;

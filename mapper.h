@@ -34,6 +34,9 @@ public:
     virtual void OnPpuScanlineStart(int) {}
     virtual void OnPpuVblank() {}
 
+    virtual void SaveTiming(StateWriter&) const {}
+    virtual void LoadTiming(StateReader&) {}
+
     virtual double ExpansionAudio() { return 0.0; }
 
     virtual void OnScanline() {}

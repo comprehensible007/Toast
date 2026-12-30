@@ -1809,6 +1809,8 @@ public:
         return pulseOut + pcm * 0.0035;
     }
 
+    void SaveTiming(StateWriter& w) const override { w.U8((u8)(audioCycle & 1)); w.U16((u16)frameDivider); w.U16(lastTile); }
+    void LoadTiming(StateReader& r) override { audioCycle = r.U8(); frameDivider = r.U16(); lastTile = r.U16(); }
     void SaveState(StateWriter& w) const override
     {
         Mapper::SaveState(w);
@@ -2951,6 +2953,17 @@ class Mapper4 : public Mapper
         return bank * 1024 + (addr & 0x3FF);
     }
 
+    bool banksDirty = true;
+    u32 prgOffsets[4] = {0,0,0,0};
+    u32 chrOffsets[8] = {0,0,0,0,0,0,0,0};
+
+    void UpdateBanks()
+    {
+        for (int i = 0; i < 4; i++) prgOffsets[i] = PrgOffset(i);
+        for (int i = 0; i < 8; i++) chrOffsets[i] = ChrOffset((u16)(i * 0x0400));
+        banksDirty = false;
+    }
+
 public:
     using Mapper::Mapper;
 
@@ -2963,7 +2976,8 @@ public:
             return true;
         }
         int slot = (addr - 0x8000) / 0x2000;
-        data = PrgByte(PrgOffset(slot) + (addr & 0x1FFF));
+        if (banksDirty) UpdateBanks();
+        data = PrgByte(prgOffsets[slot] + (addr & 0x1FFF));
         return true;
     }
 
@@ -2980,6 +2994,7 @@ public:
 
         if (addr < 0xA000)
         {
+            banksDirty = true;
             if (even) bankSelect = data;
             else R[bankSelect & 0x07] = data;
         }
@@ -3014,7 +3029,8 @@ public:
     bool PpuRead(u16 addr, u8& data) override
     {
         if (addr >= 0x2000) return false;
-        data = ChrByte(ChrOffset(addr));
+        if (banksDirty) UpdateBanks();
+        data = ChrByte(chrOffsets[addr >> 10] + (addr & 0x03FF));
         return true;
     }
 
@@ -3067,6 +3083,7 @@ public:
     {
         Mapper::LoadState(r);
         bankSelect = r.U8();
+        banksDirty = true;
         for (int i = 0; i < 8; i++) R[i] = r.U8();
         prgRamEnabled = r.Bool();
         prgRamWriteProtect = r.Bool();

@@ -6,98 +6,102 @@ Cpu6502::Cpu6502()
     BuildTable();
 }
 
-u8 Cpu6502::Read(u16 addr) { return bus->CpuRead(addr); }
-void Cpu6502::Write(u16 addr, u8 data) { bus->CpuWrite(addr, data); }
+u8 Cpu6502::Read(u16 addr)
+{
+    if (bus->apu.DmcDmaPending()) bus->RunDmcDma(addr);
+    bus->BeginCpuCycle();
+    u8 v = bus->CpuRead(addr);
+    bus->EndCpuCycle();
+    return v;
+}
+
+void Cpu6502::Write(u16 addr, u8 data)
+{
+    bus->BeginCpuCycle();
+    bus->CpuWrite(addr, data);
+    bus->EndCpuCycle();
+}
+
+void Cpu6502::Tick()
+{
+    bus->BeginCpuCycle();
+    bus->EndCpuCycle();
+}
 
 void Cpu6502::Reset()
 {
-    addrAbs = 0xFFFC;
-    u16 lo = Read(addrAbs);
-    u16 hi = Read(addrAbs + 1);
-    pc = (hi << 8) | lo;
-
     a = 0; x = 0; y = 0;
     sp = 0xFD;
     status = 0x00 | U | I;
 
-    nmiPending = false; nmiSampled = false;
-    irqSampled = false; irqLine = false;
+    needNmi = false; prevNeedNmi = false;
+    runIrq = false; prevRunIrq = false;
+    irqLine = false;
+    prevNmiLine = bus ? bus->ppu.NmiLine() : false;
 
     addrRel = 0; addrAbs = 0; fetched = 0;
-    cyclesRemaining = 8;
+    cyclesRemaining = 0;
+
+    for (int i = 0; i < 5; i++) Tick();
+    u16 lo = Read(0xFFFC);
+    u16 hi = Read(0xFFFD);
+    pc = (hi << 8) | lo;
 }
 
-void Cpu6502::IRQ()
+void Cpu6502::PollInterrupts(bool nmiLine, bool irqLevel)
 {
-    if (GetFlag(I)) return;
+    prevNeedNmi = needNmi;
+    prevRunIrq = runIrq;
+    if (!prevNmiLine && nmiLine) needNmi = true;
+    prevNmiLine = nmiLine;
+    irqLine = irqLevel;
+    runIrq = irqLevel && !GetFlag(I);
+}
+
+void Cpu6502::Interrupt(bool brk)
+{
+    if (!brk)
+    {
+        Read(pc);
+        Read(pc);
+    }
     Write(0x0100 + sp, (pc >> 8) & 0xFF); sp--;
     Write(0x0100 + sp, pc & 0xFF); sp--;
-    SetFlag(B, false);
-    SetFlag(U, true);
-    Write(0x0100 + sp, status); sp--;
-    SetFlag(I, true);
 
-    addrAbs = 0xFFFE;
-    u16 lo = Read(addrAbs);
-    u16 hi = Read(addrAbs + 1);
-    pc = (hi << 8) | lo;
-    cyclesRemaining = 7;
-}
-
-void Cpu6502::NMI()
-{
-    Write(0x0100 + sp, (pc >> 8) & 0xFF); sp--;
-    Write(0x0100 + sp, pc & 0xFF); sp--;
-    SetFlag(B, false);
-    SetFlag(U, true);
-    Write(0x0100 + sp, status); sp--;
-    SetFlag(I, true);
-
-    addrAbs = 0xFFFA;
-    u16 lo = Read(addrAbs);
-    u16 hi = Read(addrAbs + 1);
-    pc = (hi << 8) | lo;
-    cyclesRemaining = 7;
-}
-
-void Cpu6502::Clock()
-{
-    if (cyclesRemaining == 1)
+    u16 vector = 0xFFFE;
+    if (needNmi)
     {
-        irqSampled = irqLine && !GetFlag(I);
-        nmiSampled = nmiPending;
+        needNmi = false;
+        vector = 0xFFFA;
     }
 
-    if (cyclesRemaining == 0)
-    {
-        if (nmiSampled)
-        {
-            nmiSampled = false;
-            nmiPending = false;
-            NMI();
-        }
-        else if (irqSampled)
-        {
-            irqSampled = false;
-            IRQ();
-        }
-        else
-        {
-            opcode = Read(pc);
-            pc++;
-            SetFlag(U, true);
+    u8 pushed = (u8)((status & ~B) | U | (brk ? B : 0));
+    Write(0x0100 + sp, pushed); sp--;
+    SetFlag(I, true);
 
-            const Instruction& ins = table[opcode];
-            cyclesRemaining = ins.cycles;
+    u16 lo = Read(vector);
+    u16 hi = Read((u16)(vector + 1));
+    pc = (hi << 8) | lo;
 
-            u8 extra1 = (this->*ins.addrmode)();
-            u8 extra2 = (this->*ins.operate)();
-            cyclesRemaining += (extra1 & extra2);
+    prevNeedNmi = false;
+    prevRunIrq = false;
+}
 
-            SetFlag(U, true);
-        }
-    }
-    cyclesRemaining--;
+void Cpu6502::Step()
+{
+    opcode = Read(pc);
+    pc++;
+    SetFlag(U, true);
+
+    const Instruction& ins = table[opcode];
+    (this->*ins.addrmode)();
+    (this->*ins.operate)();
+
+    SetFlag(U, true);
+
+    bool takeInterrupt = prevNeedNmi || prevRunIrq;
+    if (bus->DmaPending()) bus->RunOamDma();
+    if (takeInterrupt) Interrupt(false);
 }
 
 u8 Cpu6502::Fetch()
@@ -107,12 +111,24 @@ u8 Cpu6502::Fetch()
     return fetched;
 }
 
-u8 Cpu6502::IMP() { fetched = a; return 0; }
+u8 Cpu6502::IMP() { fetched = a; Read(pc); return 0; }
 u8 Cpu6502::IMM() { addrAbs = pc++; return 0; }
 
 u8 Cpu6502::ZP0() { addrAbs = Read(pc++) & 0x00FF; return 0; }
-u8 Cpu6502::ZPX() { addrAbs = (Read(pc++) + x) & 0x00FF; return 0; }
-u8 Cpu6502::ZPY() { addrAbs = (Read(pc++) + y) & 0x00FF; return 0; }
+u8 Cpu6502::ZPX()
+{
+    u16 base = Read(pc++);
+    Read(base);
+    addrAbs = (base + x) & 0x00FF;
+    return 0;
+}
+u8 Cpu6502::ZPY()
+{
+    u16 base = Read(pc++);
+    Read(base);
+    addrAbs = (base + y) & 0x00FF;
+    return 0;
+}
 
 u8 Cpu6502::REL()
 {
@@ -133,16 +149,22 @@ u8 Cpu6502::ABX()
 {
     u16 lo = Read(pc++);
     u16 hi = Read(pc++);
-    addrAbs = ((hi << 8) | lo) + x;
-    return ((addrAbs & 0xFF00) != (hi << 8)) ? 1 : 0;
+    u16 base = (hi << 8) | lo;
+    addrAbs = base + x;
+    bool crossed = (addrAbs & 0xFF00) != (base & 0xFF00);
+    if (crossed || table[opcode].cycles >= 5) Read((base & 0xFF00) | (addrAbs & 0x00FF));
+    return crossed ? 1 : 0;
 }
 
 u8 Cpu6502::ABY()
 {
     u16 lo = Read(pc++);
     u16 hi = Read(pc++);
-    addrAbs = ((hi << 8) | lo) + y;
-    return ((addrAbs & 0xFF00) != (hi << 8)) ? 1 : 0;
+    u16 base = (hi << 8) | lo;
+    addrAbs = base + y;
+    bool crossed = (addrAbs & 0xFF00) != (base & 0xFF00);
+    if (crossed || table[opcode].cycles >= 5) Read((base & 0xFF00) | (addrAbs & 0x00FF));
+    return crossed ? 1 : 0;
 }
 
 u8 Cpu6502::IND()
@@ -169,6 +191,7 @@ u8 Cpu6502::IND()
 u8 Cpu6502::IZX()
 {
     u8 t = Read(pc++);
+    Read(t);
     u16 lo = Read((u16)(t + x) & 0x00FF);
     u16 hi = Read((u16)(t + x + 1) & 0x00FF);
     addrAbs = (hi << 8) | lo;
@@ -180,9 +203,11 @@ u8 Cpu6502::IZY()
     u8 t = Read(pc++);
     u16 lo = Read(t & 0x00FF);
     u16 hi = Read((t + 1) & 0x00FF);
-    addrAbs = (hi << 8) | lo;
-    addrAbs += y;
-    return ((addrAbs & 0xFF00) != (hi << 8)) ? 1 : 0;
+    u16 base = (hi << 8) | lo;
+    addrAbs = base + y;
+    bool crossed = (addrAbs & 0xFF00) != (base & 0xFF00);
+    if (crossed || table[opcode].cycles >= 6) Read((base & 0xFF00) | (addrAbs & 0x00FF));
+    return crossed ? 1 : 0;
 }
 
 u8 Cpu6502::ADC()
@@ -222,7 +247,7 @@ u8 Cpu6502::ASL()
     SetFlag(Z, (tmp & 0xFF) == 0);
     SetFlag(N, tmp & 0x80);
     if (table[opcode].addrmode == &Cpu6502::IMP) a = tmp & 0xFF;
-    else Write(addrAbs, tmp & 0xFF);
+    else { Write(addrAbs, fetched); Write(addrAbs, tmp & 0xFF); }
     return 0;
 }
 
@@ -234,7 +259,7 @@ u8 Cpu6502::LSR()
     SetFlag(Z, (tmp & 0xFF) == 0);
     SetFlag(N, tmp & 0x80);
     if (table[opcode].addrmode == &Cpu6502::IMP) a = tmp & 0xFF;
-    else Write(addrAbs, tmp & 0xFF);
+    else { Write(addrAbs, fetched); Write(addrAbs, tmp & 0xFF); }
     return 0;
 }
 
@@ -246,7 +271,7 @@ u8 Cpu6502::ROL()
     SetFlag(Z, (tmp & 0xFF) == 0);
     SetFlag(N, tmp & 0x80);
     if (table[opcode].addrmode == &Cpu6502::IMP) a = tmp & 0xFF;
-    else Write(addrAbs, tmp & 0xFF);
+    else { Write(addrAbs, fetched); Write(addrAbs, tmp & 0xFF); }
     return 0;
 }
 
@@ -258,12 +283,12 @@ u8 Cpu6502::ROR()
     SetFlag(Z, (tmp & 0xFF) == 0);
     SetFlag(N, tmp & 0x80);
     if (table[opcode].addrmode == &Cpu6502::IMP) a = tmp & 0xFF;
-    else Write(addrAbs, tmp & 0xFF);
+    else { Write(addrAbs, fetched); Write(addrAbs, tmp & 0xFF); }
     return 0;
 }
 
-u8 Cpu6502::INC() { Fetch(); u8 tmp = fetched + 1; Write(addrAbs, tmp); SetFlag(Z, tmp == 0); SetFlag(N, tmp & 0x80); return 0; }
-u8 Cpu6502::DEC() { Fetch(); u8 tmp = fetched - 1; Write(addrAbs, tmp); SetFlag(Z, tmp == 0); SetFlag(N, tmp & 0x80); return 0; }
+u8 Cpu6502::INC() { Fetch(); u8 tmp = fetched + 1; Write(addrAbs, fetched); Write(addrAbs, tmp); SetFlag(Z, tmp == 0); SetFlag(N, tmp & 0x80); return 0; }
+u8 Cpu6502::DEC() { Fetch(); u8 tmp = fetched - 1; Write(addrAbs, fetched); Write(addrAbs, tmp); SetFlag(Z, tmp == 0); SetFlag(N, tmp & 0x80); return 0; }
 u8 Cpu6502::INX() { x++; SetFlag(Z, x == 0); SetFlag(N, x & 0x80); return 0; }
 u8 Cpu6502::INY() { y++; SetFlag(Z, y == 0); SetFlag(N, y & 0x80); return 0; }
 u8 Cpu6502::DEX() { x--; SetFlag(Z, x == 0); SetFlag(N, x & 0x80); return 0; }
@@ -283,22 +308,25 @@ u8 Cpu6502::BIT()
     return 0;
 }
 
-static inline u8 BranchHelper(Cpu6502& cpu, bool cond, u16& pc, u16 addrRel)
+void Cpu6502::Branch(bool cond)
 {
-    if (!cond) return 0;
-    u16 oldPc = pc;
-    pc += addrRel;
-    return ((pc & 0xFF00) != (oldPc & 0xFF00)) ? 2 : 1;
+    if (!cond) return;
+    u16 newPc = (u16)(pc + addrRel);
+    bool crossed = (newPc & 0xFF00) != (pc & 0xFF00);
+    if (!crossed && runIrq && !prevRunIrq) runIrq = false;
+    Read(pc);
+    if (crossed) Read((u16)((pc & 0xFF00) | (newPc & 0x00FF)));
+    pc = newPc;
 }
 
-u8 Cpu6502::BCC() { if (!GetFlag(C)) { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BCS() { if (GetFlag(C))  { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BEQ() { if (GetFlag(Z))  { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BNE() { if (!GetFlag(Z)) { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BMI() { if (GetFlag(N))  { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BPL() { if (!GetFlag(N)) { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BVC() { if (!GetFlag(V)) { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
-u8 Cpu6502::BVS() { if (GetFlag(V))  { cyclesRemaining += BranchHelper(*this, true, pc, addrRel); } return 0; }
+u8 Cpu6502::BCC() { Branch(!GetFlag(C)); return 0; }
+u8 Cpu6502::BCS() { Branch(GetFlag(C)); return 0; }
+u8 Cpu6502::BEQ() { Branch(GetFlag(Z)); return 0; }
+u8 Cpu6502::BNE() { Branch(!GetFlag(Z)); return 0; }
+u8 Cpu6502::BMI() { Branch(GetFlag(N)); return 0; }
+u8 Cpu6502::BPL() { Branch(!GetFlag(N)); return 0; }
+u8 Cpu6502::BVC() { Branch(!GetFlag(V)); return 0; }
+u8 Cpu6502::BVS() { Branch(GetFlag(V)); return 0; }
 
 u8 Cpu6502::CLC() { SetFlag(C, false); return 0; }
 u8 Cpu6502::CLD() { SetFlag(D, false); return 0; }
@@ -311,6 +339,7 @@ u8 Cpu6502::SEI() { SetFlag(I, true); return 0; }
 u8 Cpu6502::JMP() { pc = addrAbs; return 0; }
 u8 Cpu6502::JSR()
 {
+    Read(0x0100 + sp);
     pc--;
     Write(0x0100 + sp, (pc >> 8) & 0xFF); sp--;
     Write(0x0100 + sp, pc & 0xFF); sp--;
@@ -319,9 +348,11 @@ u8 Cpu6502::JSR()
 }
 u8 Cpu6502::RTS()
 {
+    Read(0x0100 + sp);
     sp++; u16 lo = Read(0x0100 + sp);
     sp++; u16 hi = Read(0x0100 + sp);
     pc = (hi << 8) | lo;
+    Read(pc);
     pc++;
     return 0;
 }
@@ -329,19 +360,13 @@ u8 Cpu6502::RTS()
 u8 Cpu6502::BRK()
 {
     pc++;
-    Write(0x0100 + sp, (pc >> 8) & 0xFF); sp--;
-    Write(0x0100 + sp, pc & 0xFF); sp--;
-    SetFlag(B, true);
-    Write(0x0100 + sp, status); sp--;
-    SetFlag(B, false);
-    SetFlag(I, true);
-
-    pc = (u16)Read(0xFFFE) | ((u16)Read(0xFFFF) << 8);
+    Interrupt(true);
     return 0;
 }
 
 u8 Cpu6502::RTI()
 {
+    Read(0x0100 + sp);
     sp++; status = Read(0x0100 + sp);
     status &= ~B;
     status &= ~U;
@@ -368,10 +393,10 @@ u8 Cpu6502::TXS() { sp = x; return 0; }
 
 u8 Cpu6502::PHA() { Write(0x0100 + sp, a); sp--; return 0; }
 u8 Cpu6502::PHP() { Write(0x0100 + sp, status | B | U); sp--; return 0; }
-u8 Cpu6502::PLA() { sp++; a = Read(0x0100 + sp); SetFlag(Z, a == 0); SetFlag(N, a & 0x80); return 0; }
-u8 Cpu6502::PLP() { sp++; status = Read(0x0100 + sp); SetFlag(U, true); SetFlag(B, false); return 0; }
+u8 Cpu6502::PLA() { Read(0x0100 + sp); sp++; a = Read(0x0100 + sp); SetFlag(Z, a == 0); SetFlag(N, a & 0x80); return 0; }
+u8 Cpu6502::PLP() { Read(0x0100 + sp); sp++; status = Read(0x0100 + sp); SetFlag(U, true); SetFlag(B, false); return 0; }
 
-u8 Cpu6502::NOP() { return 1; }
+u8 Cpu6502::NOP() { if (!(table[opcode].addrmode == &Cpu6502::IMP)) Fetch(); return 1; }
 u8 Cpu6502::XXX() { return 0; }
 
 void Cpu6502::AddWithCarry(u8 value)
@@ -399,6 +424,7 @@ u8 Cpu6502::SLO()
     Fetch();
     SetFlag(C, fetched & 0x80);
     u8 v = (u8)(fetched << 1);
+    Write(addrAbs, fetched);
     Write(addrAbs, v);
     a |= v;
     SetFlag(Z, a == 0); SetFlag(N, a & 0x80);
@@ -410,6 +436,7 @@ u8 Cpu6502::RLA()
     Fetch();
     u8 v = (u8)((fetched << 1) | GetFlag(C));
     SetFlag(C, fetched & 0x80);
+    Write(addrAbs, fetched);
     Write(addrAbs, v);
     a &= v;
     SetFlag(Z, a == 0); SetFlag(N, a & 0x80);
@@ -421,6 +448,7 @@ u8 Cpu6502::SRE()
     Fetch();
     SetFlag(C, fetched & 0x01);
     u8 v = (u8)(fetched >> 1);
+    Write(addrAbs, fetched);
     Write(addrAbs, v);
     a ^= v;
     SetFlag(Z, a == 0); SetFlag(N, a & 0x80);
@@ -432,6 +460,7 @@ u8 Cpu6502::RRA()
     Fetch();
     u8 v = (u8)((GetFlag(C) << 7) | (fetched >> 1));
     SetFlag(C, fetched & 0x01);
+    Write(addrAbs, fetched);
     Write(addrAbs, v);
     AddWithCarry(v);
     return 0;
@@ -441,6 +470,7 @@ u8 Cpu6502::DCP()
 {
     Fetch();
     u8 v = (u8)(fetched - 1);
+    Write(addrAbs, fetched);
     Write(addrAbs, v);
     SetFlag(C, a >= v);
     SetFlag(Z, a == v);
@@ -452,6 +482,7 @@ u8 Cpu6502::ISB()
 {
     Fetch();
     u8 v = (u8)(fetched + 1);
+    Write(addrAbs, fetched);
     Write(addrAbs, v);
     AddWithCarry((u8)~v);
     return 0;
@@ -517,7 +548,7 @@ u8 Cpu6502::XAA()
 u8 Cpu6502::LXA()
 {
     Fetch();
-    a = x = (u8)((a | 0xEE) & fetched);
+    a = x = (u8)((a | 0xFF) & fetched);
     SetFlag(Z, a == 0); SetFlag(N, a & 0x80);
     return 0;
 }
@@ -532,15 +563,21 @@ u8 Cpu6502::TAS()
 
 u8 Cpu6502::SHY()
 {
-    u8 hi = (u8)(((u16)(addrAbs - x)) >> 8);
-    Write(addrAbs, (u8)(y & (hi + 1)));
+    u16 base = (u16)(addrAbs - x);
+    u8 value = (u8)(y & ((base >> 8) + 1));
+    u16 target = addrAbs;
+    if ((base & 0xFF00) != (addrAbs & 0xFF00)) target = (u16)((value << 8) | (addrAbs & 0x00FF));
+    Write(target, value);
     return 0;
 }
 
 u8 Cpu6502::SHX()
 {
-    u8 hi = (u8)(((u16)(addrAbs - y)) >> 8);
-    Write(addrAbs, (u8)(x & (hi + 1)));
+    u16 base = (u16)(addrAbs - y);
+    u8 value = (u8)(x & ((base >> 8) + 1));
+    u16 target = addrAbs;
+    if ((base & 0xFF00) != (addrAbs & 0xFF00)) target = (u16)((value << 8) | (addrAbs & 0x00FF));
+    Write(target, value);
     return 0;
 }
 
@@ -722,7 +759,7 @@ void Cpu6502::SaveState(StateWriter& w) const
     w.U16(pc); w.U8(status);
     w.U8(fetched); w.U16(addrAbs); w.U16(addrRel);
     w.U8(opcode); w.U8(cyclesRemaining);
-    w.Bool(nmiPending); w.Bool(irqLine);
+    w.Bool(needNmi); w.Bool(irqLine);
 }
 
 void Cpu6502::LoadState(StateReader& r)
@@ -730,6 +767,20 @@ void Cpu6502::LoadState(StateReader& r)
     a = r.U8(); x = r.U8(); y = r.U8(); sp = r.U8();
     pc = r.U16(); status = r.U8();
     fetched = r.U8(); addrAbs = r.U16(); addrRel = r.U16();
-    opcode = r.U8(); cyclesRemaining = r.U8();
-    nmiPending = r.Bool(); irqLine = r.Bool();
+    opcode = r.U8(); r.U8(); cyclesRemaining = 0;
+    needNmi = r.Bool(); irqLine = r.Bool();
+    prevNeedNmi = false; runIrq = false; prevRunIrq = false;
+    prevNmiLine = bus ? bus->ppu.NmiLine() : false;
+}
+
+void Cpu6502::SaveExtra(StateWriter& w) const
+{
+    w.Bool(prevNeedNmi); w.Bool(prevNmiLine);
+    w.Bool(runIrq); w.Bool(prevRunIrq);
+}
+
+void Cpu6502::LoadExtra(StateReader& r)
+{
+    prevNeedNmi = r.Bool(); prevNmiLine = r.Bool();
+    runIrq = r.Bool(); prevRunIrq = r.Bool();
 }

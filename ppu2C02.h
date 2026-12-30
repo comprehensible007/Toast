@@ -13,20 +13,33 @@ public:
     std::array<u32, 256 * 240> screen{};
     bool frameComplete = false;
 
-    void ConnectCartridge(Cartridge* c) { cart = c; }
+    void ConnectCartridge(Cartridge* c);
     void Reset();
     void Clock();
+    void Run(int dots)
+    {
+        if (deferLeft >= dots) { deferLeft -= dots; pendingDots += dots; }
+        else RunNow(dots);
+    }
+    void Sync();
 
     u8   CpuRead(u16 addr);
     void CpuWrite(u16 addr, u8 data);
 
     bool nmiRequested = false;
+    bool preventVbl = false;
+    int nmiDelay = 1;
+    int vblSeen = 0;
+    int overflowDot = -1;
+    bool NmiLine() const { return (status & 0x80) && (vblSeen >= nmiDelay) && (ctrl & 0x80); }
 
     u8 oam[256]{};
     u8 oamAddr = 0;
 
     void SaveState(StateWriter& w) const;
     void LoadState(StateReader& r);
+    void SaveExtra(StateWriter& w) const;
+    void LoadExtra(StateReader& r);
     
     int GetScanline() const { return scanline; }
     int GetCycle() const { return cycle; }
@@ -54,6 +67,8 @@ private:
     bool addrLatch = false;
 
     u8 dataBuffer = 0;
+    u8 ppuLatch = 0;
+    long long latchStamp[8]{};
 
     int scanline = -1;
     int cycle = 0;
@@ -83,6 +98,29 @@ private:
     void PpuWrite(u16 addr, u8 data);
     u8 GetPalette(u8 palette, u8 pixel);
     u8 PpuReadFetch(u16 addr);
+    u8 LatchValue();
+    void RefreshLatch(u8 value, u8 bitMask);
+    void TrackA12(u16 addr);
+    void ClockDot();
+    void RunNow(int dots);
+    void RunTile();
+    void ShiftSprites();
+    void FlushSpriteLag();
+    void FindSpriteIdle();
+    int pendingDots = 0;
+    int deferLeft = 0;
+    int touchedLine = -2;
+    int spriteIdle = 0;
+    int spriteLag = 0;
+    bool canDefer = false;
+    void AdvanceDot();
+    int sentFetchKind = -1;
+    void SendFetchKind(int kind)
+    {
+        if (kind == sentFetchKind) return;
+        sentFetchKind = kind;
+        if (cart) cart->SetFetchKind(kind);
+    }
 
     void IncScrollX();
     void IncScrollY();
@@ -91,6 +129,7 @@ private:
     void LoadBgShifters();
     void UpdateShifters();
     void EvaluateSprites();
+    void ScheduleOverflow();
     void FetchSpritePatternByte(int slot, bool high);
     void TouchDummySpriteFetch();
     void ComputePixel(int sl, int x);

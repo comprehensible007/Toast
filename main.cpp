@@ -8,7 +8,6 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <commctrl.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 
@@ -51,11 +50,18 @@ enum : UINT_PTR
     ID_OPTIONS = 3,
     ID_HEX_EDITOR = 4,
     ID_GAME_GENIE = 7,
+    ID_VIDEO = 9,
     ID_TOAST_CONFIG = 8,
     ID_SAVE_STATE_ZIP = 5,
     ID_LOAD_STATE_ZIP = 6,
     ID_SAVE_SLOT_BASE = 10,
     ID_LOAD_SLOT_BASE = 30,
+    ID_TAS_RECORD = 50,
+    ID_TAS_PLAY = 51,
+    ID_TAS_CONTINUE = 52,
+    ID_TAS_STOP = 53,
+    ID_TAS_FRAME_ADVANCE = 54,
+    ID_TAS_SPEED_BASE = 60,
 };
 
 Cartridge emuCart;
@@ -69,6 +75,7 @@ bool emuRunning = false;
 bool winActive = true;
 std::wstring loadedRom;
 HWND mainWnd = nullptr;
+static volatile int slowDivider = 1;
 BITMAPINFO frameBmi{};
 std::vector<u32> frameBuf(NES_W * NES_H, 0xFF000000);
 
@@ -275,12 +282,16 @@ struct ToastBindings
     int HexEditor = 'H';
     int GameGenie = 'G';
     int PauseResume = VK_F8;
+    int Video = 'V';
+    int FrameAdvance = 'F';
 };
 
+static const int HOTKEY_COUNT = 10;
 static ToastBindings hotKeys;
-static const wchar_t* hotkeyNames[8] = {
+static const wchar_t* hotkeyNames[HOTKEY_COUNT] = {
     L"Reset", L"OpenRom", L"InputConfig", L"ToastConfig",
-    L"Options", L"HexEditor", L"GameGenie", L"PauseResume"
+    L"Options", L"HexEditor", L"GameGenie", L"PauseResume",
+    L"Video", L"FrameAdvance"
 };
 
 int* ToastBindingSlotOf(ToastBindings& kb, int index)
@@ -294,7 +305,9 @@ int* ToastBindingSlotOf(ToastBindings& kb, int index)
     case 4: return &kb.Options;
     case 5: return &kb.HexEditor;
     case 6: return &kb.GameGenie;
-    default: return &kb.PauseResume;
+    case 7: return &kb.PauseResume;
+    case 8: return &kb.Video;
+    default: return &kb.FrameAdvance;
     }
 }
 
@@ -307,7 +320,7 @@ void SaveToastBindings()
 {
     std::wofstream f(NarrowPath(GetToastBindingsFilePath()).c_str());
     if (!f.is_open()) return;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < HOTKEY_COUNT; i++)
         f << hotkeyNames[i] << L"=" << *ToastBindingSlotOf(hotKeys, i) << L"\n";
 }
 
@@ -325,7 +338,7 @@ void LoadToastBindings()
         int val = _wtoi(line.substr(eq + 1).c_str());
         if (val <= 0) continue;
 
-        for (int i = 0; i < 8; i++)
+        for (int i = 0; i < HOTKEY_COUNT; i++)
         {
             if (name == hotkeyNames[i]) { *ToastBindingSlotOf(hotKeys, i) = val; break; }
         }
@@ -336,6 +349,7 @@ HMENU menuFile = nullptr;
 HMENU menuInput = nullptr;
 HMENU menuPrefs = nullptr;
 HMENU menuTools = nullptr;
+HMENU menuTas = nullptr;
 
 std::wstring MenuAccelText(int vk)
 {
@@ -357,8 +371,16 @@ void RebuildMenuAccelerators()
     }
 
     if (menuPrefs)
+    {
         ModifyMenuW(menuPrefs, ID_OPTIONS, MF_BYCOMMAND | MF_STRING, ID_OPTIONS,
             (L"Preferences..." + MenuAccelText(hotKeys.Options)).c_str());
+        ModifyMenuW(menuPrefs, ID_VIDEO, MF_BYCOMMAND | MF_STRING, ID_VIDEO,
+            (L"Video..." + MenuAccelText(hotKeys.Video)).c_str());
+    }
+
+    if (menuTas)
+        ModifyMenuW(menuTas, ID_TAS_FRAME_ADVANCE, MF_BYCOMMAND | MF_STRING, ID_TAS_FRAME_ADVANCE,
+            (L"Frame Advance\t" + KeyName(hotKeys.FrameAdvance)).c_str());
 
     if (menuTools)
     {
@@ -374,13 +396,14 @@ void RebuildMenuAccelerators()
 static HWND hotCfgWnd = nullptr;
 static ToastBindings hotKeysTemp;
 static int hotListening = -1;
-static bool hotConflict[8]{};
+static bool hotConflict[HOTKEY_COUNT]{};
 static const int ID_TOAST_REBIND_BASE = 500;
 static const int ID_TOAST_TIMER_KEYPOLL = 3;
 static const wchar_t* TOASTKEYS_CLASS = L"NesEmuToastConfigClass";
-static const wchar_t* hotkeyLabels[8] = {
+static const wchar_t* hotkeyLabels[HOTKEY_COUNT] = {
     L"Reset", L"Open ROM", L"Configure NES", L"Configure Toast",
-    L"Preferences", L"Hex Editor", L"Game Genie", L"Pause / Resume"
+    L"Preferences", L"Hex Editor", L"Game Genie", L"Pause / Resume",
+    L"Video", L"Frame Advance (no Ctrl)"
 };
 
 void RefreshToastRebindButtonText(HWND hwnd, int index)
@@ -392,18 +415,18 @@ void RefreshToastRebindButtonText(HWND hwnd, int index)
 
 void RecomputeToastConflicts(HWND hwnd)
 {
-    for (int i = 0; i < 8; i++) hotConflict[i] = false;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < HOTKEY_COUNT; i++) hotConflict[i] = false;
+    for (int i = 0; i < HOTKEY_COUNT; i++)
     {
         int vi = *ToastBindingSlotOf(hotKeysTemp, i);
         if (vi <= 0) continue;
-        for (int j = i + 1; j < 8; j++)
+        for (int j = i + 1; j < HOTKEY_COUNT; j++)
         {
             int vj = *ToastBindingSlotOf(hotKeysTemp, j);
             if (vi == vj) { hotConflict[i] = true; hotConflict[j] = true; }
         }
     }
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < HOTKEY_COUNT; i++)
         InvalidateRect(GetDlgItem(hwnd, ID_TOAST_REBIND_BASE + i), nullptr, TRUE);
 }
 
@@ -415,8 +438,8 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     {
         hotCfgWnd = hwnd;
         hotKeysTemp = hotKeys;
-        const int rowH = 32, labelW = 130, btnW = 150, padX = 16, padY = 16;
-        for (int i = 0; i < 8; i++)
+        const int rowH = 32, labelW = 160, btnW = 150, padX = 16, padY = 16;
+        for (int i = 0; i < HOTKEY_COUNT; i++)
         {
             int y = padY + i * rowH;
             CreateWindowW(L"STATIC", hotkeyLabels[i], WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -424,7 +447,7 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_OWNERDRAW,
                 padX + labelW, y, btnW, 24, hwnd, (HMENU)(UINT_PTR)(ID_TOAST_REBIND_BASE + i), nullptr, nullptr);
         }
-        for (int i = 0; i < 8; i++) RefreshToastRebindButtonText(hwnd, i);
+        for (int i = 0; i < HOTKEY_COUNT; i++) RefreshToastRebindButtonText(hwnd, i);
         RecomputeToastConflicts(hwnd);
         SetTimer(hwnd, ID_TOAST_TIMER_KEYPOLL, 40, nullptr);
         return 0;
@@ -433,10 +456,10 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_COMMAND:
     {
         int id = LOWORD(wParam);
-        if (id >= ID_TOAST_REBIND_BASE && id < ID_TOAST_REBIND_BASE + 8)
+        if (id >= ID_TOAST_REBIND_BASE && id < ID_TOAST_REBIND_BASE + HOTKEY_COUNT)
         {
             hotListening = id - ID_TOAST_REBIND_BASE;
-            for (int i = 0; i < 8; i++) RefreshToastRebindButtonText(hwnd, i);
+            for (int i = 0; i < HOTKEY_COUNT; i++) RefreshToastRebindButtonText(hwnd, i);
         }
         return 0;
     }
@@ -459,7 +482,7 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
 
                 hotListening = -1;
-                for (int i = 0; i < 8; i++) RefreshToastRebindButtonText(hwnd, i);
+                for (int i = 0; i < HOTKEY_COUNT; i++) RefreshToastRebindButtonText(hwnd, i);
                 RecomputeToastConflicts(hwnd);
                 break;
             }
@@ -469,7 +492,7 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_DRAWITEM:
     {
         LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lParam;
-        if (dis->CtlID >= ID_TOAST_REBIND_BASE && dis->CtlID < ID_TOAST_REBIND_BASE + 8)
+        if (dis->CtlID >= ID_TOAST_REBIND_BASE && dis->CtlID < ID_TOAST_REBIND_BASE + HOTKEY_COUNT)
         {
             int idx = dis->CtlID - ID_TOAST_REBIND_BASE;
             bool pressed = (dis->itemState & ODS_SELECTED) != 0;
@@ -528,7 +551,7 @@ void OpenToastConfig(HWND owner)
         classRegistered = true;
     }
 
-    RECT wr{ 0, 0, 330, 288 };
+    RECT wr{ 0, 0, 360, 32 + HOTKEY_COUNT * 32 };
     AdjustWindowRect(&wr, WS_CAPTION | WS_SYSMENU, FALSE);
 
     HWND hwnd = CreateWindowW(TOASTKEYS_CLASS, L"Configure Toast",
@@ -909,7 +932,7 @@ DWORD WINAPI AudioThreadProc(LPVOID)
         wf.nBlockAlign = wf.nChannels * wf.wBitsPerSample / 8;
         wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
 
-        REFERENCE_TIME bufDuration = 200000;
+        REFERENCE_TIME bufDuration = 300000;
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             bufDuration, 0, &wf, nullptr);
@@ -925,6 +948,7 @@ DWORD WINAPI AudioThreadProc(LPVOID)
         client->Start();
 
         AudioFader fader;
+        bool primed = false;
         DWORD lastDeviceCheck = GetTickCount();
 
         for (;;)
@@ -948,11 +972,21 @@ DWORD WINAPI AudioThreadProc(LPVOID)
             if (FAILED(renderClient->GetBuffer(framesAvailable, &data))) break;
 
             int16_t* out = (int16_t*)data;
+            size_t queued = (emuBus.apu.ringWrite.load(std::memory_order_acquire)
+                - emuBus.apu.ringRead.load(std::memory_order_relaxed)) & (Apu2A03::kRingSize - 1);
+            if (slowDivider > 1) primed = false;
+            else if (!primed && queued >= 1500) primed = true;
+            if (queued > 7000)
+            {
+                size_t w = emuBus.apu.ringWrite.load(std::memory_order_acquire);
+                emuBus.apu.ringRead.store((w - 2200) & (Apu2A03::kRingSize - 1), std::memory_order_release);
+            }
             for (UINT32 i = 0; i < framesAvailable; i++)
             {
                 size_t r = emuBus.apu.ringRead.load(std::memory_order_relaxed);
-                if (r == emuBus.apu.ringWrite.load(std::memory_order_acquire))
+                if (!primed || r == emuBus.apu.ringWrite.load(std::memory_order_acquire))
                 {
+                    primed = false;
                     out[i] = fader.Process(false, 0);
                 }
                 else
@@ -994,6 +1028,206 @@ void StopAudio()
     }
 }
 
+// tas stuff
+enum MovieMode { MOVIE_NONE, MOVIE_RECORDING, MOVIE_PLAYING };
+
+struct MovieFrame
+{
+    u8 pad[2];
+    u8 reset;
+};
+
+static MovieMode movieMode = MOVIE_NONE;
+static std::vector<MovieFrame> movie;
+static size_t movieFrame = 0;
+static u32 movieId = 0;
+static u32 movieRerecords = 0;
+static bool movieDirty = false;
+static bool movieReset = false;
+static const u32 MOVIE_BLOCK_MAGIC = 0x56544F4D;
+
+void UpdateWindowTitle(HWND hwnd);
+bool LoadRom(HWND hwnd, const std::wstring& path);
+void PaintFrame(HWND hwnd);
+
+static void StartMovie(MovieMode mode)
+{
+    movieMode = mode;
+    movieFrame = 0;
+    movieReset = false;
+}
+
+static void ClearMovie()
+{
+    movieMode = MOVIE_NONE;
+    movie.clear();
+    movieFrame = 0;
+    movieDirty = false;
+    movieReset = false;
+}
+
+static void ResetConsole()
+{
+    emuBus.Reset();
+    emuCpu.Reset();
+}
+
+static bool MovieStep()
+{
+    if (movieMode == MOVIE_RECORDING)
+    {
+        MovieFrame f;
+        f.pad[0] = emuBus.controllerState[0];
+        f.pad[1] = emuBus.controllerState[1];
+        f.reset = movieReset ? 1 : 0;
+        movieReset = false;
+        movie.resize(movieFrame);
+        movie.push_back(f);
+        movieFrame++;
+        movieDirty = true;
+        if (f.reset) ResetConsole();
+    }
+    else if (movieMode == MOVIE_PLAYING)
+    {
+        if (movieFrame >= movie.size())
+        {
+            movieMode = MOVIE_NONE;
+            return false;
+        }
+        const MovieFrame& f = movie[movieFrame++];
+        emuBus.controllerState[0] = f.pad[0];
+        emuBus.controllerState[1] = f.pad[1];
+        if (f.reset) ResetConsole();
+    }
+    return true;
+}
+
+static void AppendMovieBlock(StateWriter& w)
+{
+    if (movieMode == MOVIE_NONE) return;
+    w.U32(MOVIE_BLOCK_MAGIC);
+    w.U32(movieId);
+    w.U32((u32)movieFrame);
+    for (size_t i = 0; i < movieFrame; i++)
+    {
+        w.U8(movie[i].pad[0]);
+        w.U8(movie[i].pad[1]);
+        w.U8(movie[i].reset);
+    }
+}
+
+static bool ReadMovieBlock(StateReader& r, bool& found, u32& id, std::vector<MovieFrame>& frames)
+{
+    found = false;
+    if (r.pos == r.len) return true;
+    if (r.U32() != MOVIE_BLOCK_MAGIC) return false;
+    id = r.U32();
+    u32 count = r.U32();
+    if (!r.ok || (size_t)count * 3 != r.len - r.pos) return false;
+    frames.resize(count);
+    for (u32 i = 0; i < count; i++)
+    {
+        frames[i].pad[0] = r.U8();
+        frames[i].pad[1] = r.U8();
+        frames[i].reset = r.U8();
+    }
+    found = true;
+    return r.ok;
+}
+
+static bool SameInputs(const std::vector<MovieFrame>& a, const std::vector<MovieFrame>& b, size_t count)
+{
+    if (a.size() < count || b.size() < count) return false;
+    for (size_t i = 0; i < count; i++)
+        if (a[i].pad[0] != b[i].pad[0] || a[i].pad[1] != b[i].pad[1] || a[i].reset != b[i].reset) return false;
+    return true;
+}
+
+static const char* MovieStateProblem(bool found, u32 id, const std::vector<MovieFrame>& frames)
+{
+    if (movieMode == MOVIE_NONE) return nullptr;
+    if (!found || id != movieId) return "This save state is not from the current movie, so it was not loaded.";
+    if (movieMode == MOVIE_PLAYING && !SameInputs(frames, movie, frames.size()))
+        return "This save state has different inputs than the movie that is playing, so it was not loaded.";
+    return nullptr;
+}
+
+static void MovieStateLoaded(const std::vector<MovieFrame>& frames)
+{
+    if (movieMode == MOVIE_NONE) return;
+    if (movieMode == MOVIE_RECORDING)
+    {
+        movie = frames;
+        movieRerecords++;
+        movieDirty = true;
+    }
+    movieFrame = frames.size();
+    movieReset = false;
+}
+
+static bool WriteMovieFile(const std::wstring& path)
+{
+    static const char letters[] = "ABsSUDLR";
+    std::ofstream f(NarrowPath(path).c_str(), std::ios::binary);
+    if (!f.is_open()) return false;
+    f << "TOAST MOVIE 1\n";
+    f << "rom " << emuCart.GetRomCrc() << "\n";
+    f << "id " << movieId << "\n";
+    f << "rerecords " << movieRerecords << "\n";
+    f << "frames " << movie.size() << "\n";
+    for (size_t i = 0; i < movie.size(); i++)
+    {
+        char line[21];
+        int n = 0;
+        line[n++] = movie[i].reset ? 'R' : '.';
+        for (int p = 0; p < 2; p++)
+        {
+            line[n++] = '|';
+            for (int b = 0; b < 8; b++) line[n++] = (movie[i].pad[p] & (1 << b)) ? letters[b] : '.';
+        }
+        line[n++] = '\n';
+        f.write(line, n);
+    }
+    f.close();
+    return !f.fail();
+}
+
+static const char* ReadMovieFile(const std::wstring& path, std::vector<MovieFrame>& frames, u32& id, u32& rerecords)
+{
+    std::ifstream f(NarrowPath(path).c_str(), std::ios::binary);
+    if (!f.is_open()) return "The movie file could not be opened.";
+
+    std::string line, word;
+    std::getline(f, line);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line != "TOAST MOVIE 1") return "This is not a Toast movie.";
+
+    u32 rom = 0;
+    unsigned long long count = 0;
+    if (!(f >> word >> rom) || word != "rom") return "This movie file is damaged.";
+    if (!(f >> word >> id) || word != "id") return "This movie file is damaged.";
+    if (!(f >> word >> rerecords) || word != "rerecords") return "This movie file is damaged.";
+    if (!(f >> word >> count) || word != "frames") return "This movie file is damaged.";
+    if (rom != emuCart.GetRomCrc()) return "This movie was made for a different ROM. Open that ROM first.";
+
+    frames.clear();
+    while (f >> line)
+    {
+        if (line.size() != 19 || line[1] != '|' || line[10] != '|') return "This movie file is damaged.";
+        MovieFrame m;
+        m.reset = line[0] != '.' ? 1 : 0;
+        for (int p = 0; p < 2; p++)
+        {
+            m.pad[p] = 0;
+            for (int b = 0; b < 8; b++)
+                if (line[2 + p * 9 + b] != '.') m.pad[p] |= (u8)(1 << b);
+        }
+        frames.push_back(m);
+    }
+    if (frames.size() != count) return "This movie file is damaged (some frames are missing).";
+    return nullptr;
+}
+
 // other window stuff and rom loading
 void UpdateWindowTitle(HWND hwnd)
 {
@@ -1003,6 +1237,14 @@ void UpdateWindowTitle(HWND hwnd)
         size_t slash = loadedRom.find_last_of(L"\\/");
         std::wstring name = (slash == std::wstring::npos) ? loadedRom : loadedRom.substr(slash + 1);
         title += L" - " + name;
+
+        wchar_t info[96] = L"";
+        if (movieMode == MOVIE_RECORDING)
+            wsprintfW(info, L" [Recording: frame %u, %u re-records]", (u32)movieFrame, movieRerecords);
+        else if (movieMode == MOVIE_PLAYING)
+            wsprintfW(info, L" [Playing: frame %u of %u]", (u32)movieFrame, (u32)movie.size());
+        title += info;
+        if (!emuRunning) title += L" [Paused]";
     }
     SetWindowTextW(hwnd, title.c_str());
 }
@@ -1039,6 +1281,8 @@ bool LoadRom(HWND hwnd, const std::wstring& path)
     return true;
 }
 
+bool FinishMovie(HWND hwnd);
+
 void OpenFileDialog(HWND hwnd)
 {
     wchar_t fileBuf[MAX_PATH] = L"";
@@ -1051,7 +1295,7 @@ void OpenFileDialog(HWND hwnd)
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     ofn.lpstrTitle = L"Open NES ROM";
 
-    if (GetOpenFileNameW(&ofn))
+    if (GetOpenFileNameW(&ofn) && FinishMovie(hwnd))
     {
         emuRunning = false;
         LoadRom(hwnd, fileBuf);
@@ -1096,12 +1340,26 @@ static bool cropEdges = false;
 void RunOneFrame()
 {
     if (!emuRunning) return;
+    if (!MovieStep())
+    {
+        emuRunning = false;
+        UpdateWindowTitle(mainWnd);
+        return;
+    }
+    if (movieMode != MOVIE_NONE) UpdateWindowTitle(mainWnd);
     emuBus.ppu.frameComplete = false;
     int guard = 400000;
     while (!emuBus.ppu.frameComplete && guard-- > 0)
     {
         emuBus.Clock();
     }
+
+    size_t queued = (emuBus.apu.ringWrite.load() - emuBus.apu.ringRead.load()) & (Apu2A03::kRingSize - 1);
+    double drift = ((double)queued - 2200.0) / 2200.0;
+    if (drift > 1.0) drift = 1.0;
+    if (drift < -1.0) drift = -1.0;
+    emuBus.apu.SetRateAdjust(1.0 + drift * 0.005);
+
     for (int i = 0; i < NES_W * NES_H; i++)
         frameBuf[i] = emuBus.ppu.screen[i];
 
@@ -1337,7 +1595,9 @@ void OpenInputConfig(HWND owner)
 
 // preferences window
 static HWND prefsWnd = nullptr;
+static HWND videoWnd = nullptr;
 static const wchar_t* PREFS_CLASS = L"NesEmuOptionsClass";
+static const wchar_t* VIDEO_CLASS = L"NesEmuVideoClass";
 static const int ID_OPT_SCALE_BASE = 400;
 static const int ID_OPT_DISCORD = 410;
 static const int ID_OPT_BACKGROUND = 411;
@@ -1345,25 +1605,6 @@ static const int ID_OPT_VIDEO_LABEL = 413;
 static const int ID_OPT_SMOOTH = 414;
 static const int ID_OPT_ASPECT = 415;
 static const int ID_OPT_CROP = 416;
-static const int ID_OPT_TAB = 420;
-
-static void EnsureTabControlClass()
-{
-    static bool done = false;
-    if (done) return;
-    done = true;
-    HMODULE lib = LoadLibraryW(L"comctl32.dll");
-    if (!lib) return;
-    typedef BOOL (WINAPI *InitCommonControlsExFn)(const INITCOMMONCONTROLSEX*);
-    InitCommonControlsExFn init = (InitCommonControlsExFn)GetProcAddress(lib, "InitCommonControlsEx");
-    if (init)
-    {
-        INITCOMMONCONTROLSEX icc;
-        icc.dwSize = sizeof(icc);
-        icc.dwICC = ICC_TAB_CLASSES;
-        init(&icc);
-    }
-}
 
 static void ApplyWindowScale(HWND prefsHwnd)
 {
@@ -1372,18 +1613,6 @@ static void ApplyWindowScale(HWND prefsHwnd)
     RECT wr{ 0, 0, NES_W * winScale, NES_H * winScale };
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, TRUE);
     SetWindowPos(owner, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOZORDER);
-}
-
-static void ShowPreferencesTab(HWND hwnd, int tab)
-{
-    const int generalIds[] = { ID_OPT_DISCORD, ID_OPT_BACKGROUND };
-    for (size_t i = 0; i < sizeof(generalIds) / sizeof(generalIds[0]); i++)
-        ShowWindow(GetDlgItem(hwnd, generalIds[i]), tab == 0 ? SW_SHOW : SW_HIDE);
-
-    int videoIds[] = { ID_OPT_VIDEO_LABEL, ID_OPT_SMOOTH, ID_OPT_ASPECT, ID_OPT_CROP,
-                       ID_OPT_SCALE_BASE, ID_OPT_SCALE_BASE + 1, ID_OPT_SCALE_BASE + 2, ID_OPT_SCALE_BASE + 3, ID_OPT_SCALE_BASE + 4 };
-    for (size_t i = 0; i < sizeof(videoIds) / sizeof(videoIds[0]); i++)
-        ShowWindow(GetDlgItem(hwnd, videoIds[i]), tab == 1 ? SW_SHOW : SW_HIDE);
 }
 
 static bool IsChecked(HWND hwnd, int id)
@@ -1397,60 +1626,14 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     {
     case WM_CREATE:
     {
-        EnsureTabControlClass();
-
-        HWND tab = CreateWindowExW(0, L"SysTabControl32", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_FOCUSNEVER,
-            8, 8, 384, 28, hwnd, (HMENU)(UINT_PTR)ID_OPT_TAB, nullptr, nullptr);
-        const wchar_t* tabNames[2] = { L"General", L"Video" };
-        for (int i = 0; i < 2; i++)
-        {
-            TCITEMW item{};
-            item.mask = TCIF_TEXT;
-            item.pszText = (LPWSTR)tabNames[i];
-            SendMessageW(tab, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&item);
-        }
-
         HWND discordCb = CreateWindowW(L"BUTTON", L"Enable Discord Rich Presence", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            20, 56, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_DISCORD, nullptr, nullptr);
+            20, 16, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_DISCORD, nullptr, nullptr);
         SendMessageW(discordCb, BM_SETCHECK, discordOn ? BST_CHECKED : BST_UNCHECKED, 0);
 
         HWND bgCb = CreateWindowW(L"BUTTON", L"Continue emulating when window is not focused", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-            20, 84, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_BACKGROUND, nullptr, nullptr);
+            20, 44, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_BACKGROUND, nullptr, nullptr);
         SendMessageW(bgCb, BM_SETCHECK, bgRun ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        CreateWindowW(L"STATIC", L"Window Size", WS_CHILD, 20, 52, 120, 20, hwnd, (HMENU)(UINT_PTR)ID_OPT_VIDEO_LABEL, nullptr, nullptr);
-        const wchar_t* labels[5] = { L"1x", L"2x", L"3x", L"4x", L"5x" };
-        for (int i = 0; i < 5; i++)
-        {
-            DWORD style = WS_CHILD | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0);
-            HWND rb = CreateWindowW(L"BUTTON", labels[i], style, 20 + i * 62, 76, 58, 22, hwnd, (HMENU)(UINT_PTR)(ID_OPT_SCALE_BASE + i), nullptr, nullptr);
-            if (winScale == i + 1) SendMessageW(rb, BM_SETCHECK, BST_CHECKED, 0);
-        }
-
-        HWND smoothCb = CreateWindowW(L"BUTTON", L"Smooth scaling", WS_CHILD | BS_AUTOCHECKBOX,
-            20, 110, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_SMOOTH, nullptr, nullptr);
-        SendMessageW(smoothCb, BM_SETCHECK, smoothScale ? BST_CHECKED : BST_UNCHECKED, 0);
-
-        HWND aspectCb = CreateWindowW(L"BUTTON", L"Keep aspect ratio when resizing", WS_CHILD | BS_AUTOCHECKBOX,
-            20, 136, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_ASPECT, nullptr, nullptr);
-        SendMessageW(aspectCb, BM_SETCHECK, keepAspect ? BST_CHECKED : BST_UNCHECKED, 0);
-
-        HWND cropCb = CreateWindowW(L"BUTTON", L"Crop hidden edges", WS_CHILD | BS_AUTOCHECKBOX,
-            20, 162, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_CROP, nullptr, nullptr);
-        SendMessageW(cropCb, BM_SETCHECK, cropOverscan ? BST_CHECKED : BST_UNCHECKED, 0);
-
-        ShowPreferencesTab(hwnd, 0);
-        return 0;
-    }
-
-    case WM_NOTIFY:
-    {
-        NMHDR* nm = (NMHDR*)lParam;
-        if (nm && nm->idFrom == ID_OPT_TAB && nm->code == TCN_SELCHANGE)
-        {
-            int sel = (int)SendMessageW(nm->hwndFrom, TCM_GETCURSEL, 0, 0);
-            ShowPreferencesTab(hwnd, sel);
-        }
         return 0;
     }
 
@@ -1458,15 +1641,7 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     {
         if (HIWORD(wParam) != BN_CLICKED) return 0;
         int id = LOWORD(wParam);
-        HWND owner = GetWindow(hwnd, GW_OWNER);
-
-        if (id >= ID_OPT_SCALE_BASE && id < ID_OPT_SCALE_BASE + 5)
-        {
-            winScale = id - ID_OPT_SCALE_BASE + 1;
-            SaveOptions();
-            ApplyWindowScale(hwnd);
-        }
-        else if (id == ID_OPT_DISCORD)
+        if (id == ID_OPT_DISCORD)
         {
             discordOn = IsChecked(hwnd, ID_OPT_DISCORD);
             SaveOptions();
@@ -1475,14 +1650,6 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         {
             bgRun = IsChecked(hwnd, ID_OPT_BACKGROUND);
             SaveOptions();
-        }
-        else if (id == ID_OPT_SMOOTH || id == ID_OPT_ASPECT || id == ID_OPT_CROP)
-        {
-            smoothScale = IsChecked(hwnd, ID_OPT_SMOOTH);
-            keepAspect = IsChecked(hwnd, ID_OPT_ASPECT);
-            cropOverscan = IsChecked(hwnd, ID_OPT_CROP);
-            SaveOptions();
-            if (owner) InvalidateRect(owner, nullptr, FALSE);
         }
         return 0;
     }
@@ -1519,7 +1686,7 @@ void OpenOptions(HWND owner)
         classRegistered = true;
     }
 
-    RECT wr{ 0, 0, 400, 200 };
+    RECT wr{ 0, 0, 400, 84 };
     AdjustWindowRect(&wr, WS_CAPTION | WS_SYSMENU, FALSE);
     prefsWnd = CreateWindowW(PREFS_CLASS, L"Preferences",
         WS_CAPTION | WS_SYSMENU,
@@ -1527,6 +1694,101 @@ void OpenOptions(HWND owner)
         wr.right - wr.left, wr.bottom - wr.top,
         owner, nullptr, (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE), nullptr);
     ShowWindow(prefsWnd, SW_SHOW);
+}
+
+// video window
+LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+    {
+        CreateWindowW(L"STATIC", L"Window Size", WS_CHILD | WS_VISIBLE, 20, 16, 120, 20, hwnd, (HMENU)(UINT_PTR)ID_OPT_VIDEO_LABEL, nullptr, nullptr);
+        const wchar_t* labels[5] = { L"1x", L"2x", L"3x", L"4x", L"5x" };
+        for (int i = 0; i < 5; i++)
+        {
+            DWORD style = WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP : 0);
+            HWND rb = CreateWindowW(L"BUTTON", labels[i], style, 20 + i * 62, 40, 58, 22, hwnd, (HMENU)(UINT_PTR)(ID_OPT_SCALE_BASE + i), nullptr, nullptr);
+            if (winScale == i + 1) SendMessageW(rb, BM_SETCHECK, BST_CHECKED, 0);
+        }
+
+        HWND smoothCb = CreateWindowW(L"BUTTON", L"Smooth scaling", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            20, 74, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_SMOOTH, nullptr, nullptr);
+        SendMessageW(smoothCb, BM_SETCHECK, smoothScale ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        HWND aspectCb = CreateWindowW(L"BUTTON", L"Keep aspect ratio when resizing", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            20, 100, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_ASPECT, nullptr, nullptr);
+        SendMessageW(aspectCb, BM_SETCHECK, keepAspect ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        HWND cropCb = CreateWindowW(L"BUTTON", L"Crop hidden edges", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            20, 126, 360, 22, hwnd, (HMENU)(UINT_PTR)ID_OPT_CROP, nullptr, nullptr);
+        SendMessageW(cropCb, BM_SETCHECK, cropOverscan ? BST_CHECKED : BST_UNCHECKED, 0);
+        return 0;
+    }
+
+    case WM_COMMAND:
+    {
+        if (HIWORD(wParam) != BN_CLICKED) return 0;
+        int id = LOWORD(wParam);
+        HWND owner = GetWindow(hwnd, GW_OWNER);
+
+        if (id >= ID_OPT_SCALE_BASE && id < ID_OPT_SCALE_BASE + 5)
+        {
+            winScale = id - ID_OPT_SCALE_BASE + 1;
+            SaveOptions();
+            ApplyWindowScale(hwnd);
+        }
+        else if (id == ID_OPT_SMOOTH || id == ID_OPT_ASPECT || id == ID_OPT_CROP)
+        {
+            smoothScale = IsChecked(hwnd, ID_OPT_SMOOTH);
+            keepAspect = IsChecked(hwnd, ID_OPT_ASPECT);
+            cropOverscan = IsChecked(hwnd, ID_OPT_CROP);
+            SaveOptions();
+            if (owner) InvalidateRect(owner, nullptr, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        videoWnd = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void OpenVideo(HWND owner)
+{
+    if (videoWnd) { SetForegroundWindow(videoWnd); return; }
+
+    static bool classRegistered = false;
+    if (!classRegistered)
+    {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(WNDCLASSEXW);
+        wc.lpfnWndProc = VideoWndProc;
+        wc.hInstance = (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE);
+        wc.lpszClassName = VIDEO_CLASS;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hIcon = LoadIconW(wc.hInstance, L"MAINICON");
+        if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, (LPCWSTR)IDI_APPLICATION);
+        wc.hIconSm = wc.hIcon;
+        RegisterClassExW(&wc);
+        classRegistered = true;
+    }
+
+    RECT wr{ 0, 0, 400, 164 };
+    AdjustWindowRect(&wr, WS_CAPTION | WS_SYSMENU, FALSE);
+    videoWnd = CreateWindowW(VIDEO_CLASS, L"Video",
+        WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        wr.right - wr.left, wr.bottom - wr.top,
+        owner, nullptr, (HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE), nullptr);
+    ShowWindow(videoWnd, SW_SHOW);
 }
 
 // save state but for zip
@@ -1749,6 +2011,7 @@ static void SaveStateToPath(const std::wstring& path)
 {
     StateWriter w;
     emuBus.SaveState(w);
+    AppendMovieBlock(w);
     const char* why = nullptr;
     if (!SaveZipVerified(path, w.buf, &why))
     {
@@ -1770,14 +2033,30 @@ static void ApplyStateBuffer(const std::vector<u8>& data)
 
     StateReader r(data.data(), data.size());
     emuBus.LoadState(r);
-    if (!r.ok || r.pos != r.len)
+    bool hasMovie = false;
+    u32 stateMovieId = 0;
+    std::vector<MovieFrame> stateFrames;
+    bool good = r.ok && ReadMovieBlock(r, hasMovie, stateMovieId, stateFrames);
+    const char* problem = good ? MovieStateProblem(hasMovie, stateMovieId, stateFrames) : nullptr;
+    if (!good || problem)
     {
         StateReader rb(backup.buf.data(), backup.buf.size());
         emuBus.LoadState(rb);
+        if (problem)
+        {
+            ShowMsg(problem, "Load State", MB_OK | MB_ICONWARNING);
+            return;
+        }
         ShowMsg(r.ok ? "This save state does not match this version of Toast (unexpected size), so it was not loaded."
                      : "This save state is corrupted, so it was not loaded.",
                 "Load State", MB_OK | MB_ICONERROR);
+        return;
     }
+
+    MovieStateLoaded(stateFrames);
+    for (int i = 0; i < NES_W * NES_H; i++) frameBuf[i] = emuBus.ppu.screen[i];
+    PaintFrame(mainWnd);
+    UpdateWindowTitle(mainWnd);
 }
 
 static void LoadStateFromPath(const std::wstring& path, bool isSlot)
@@ -2020,7 +2299,7 @@ LRESULT CALLBACK HexEditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             else
             {
                 u8 val = (u8)((hexNib << 4) | digit);
-                emuBus.CpuWrite((u16)hexSel, val);
+                if (movieMode == MOVIE_NONE) emuBus.CpuWrite((u16)hexSel, val);
                 hexNib = -1;
                 if (hexSel < 0xFFFF) hexSel++;
             }
@@ -2181,6 +2460,7 @@ static bool GgDecode(const std::wstring& text, GgEntry& out)
 static void GgApply()
 {
     emuBus.gameGenie.clear();
+    if (movieMode != MOVIE_NONE) return;
     for (const auto& e : ggCodes)
         if (e.enabled)
             emuBus.gameGenie.push_back({ e.addr, e.value, e.compare, e.hasCompare });
@@ -2358,6 +2638,129 @@ void OpenGameGenie(HWND owner)
     ShowWindow(ggWnd, SW_SHOW);
 }
 
+// tas menu
+static bool MovieFileDialog(HWND hwnd, bool save, std::wstring& path)
+{
+    wchar_t fileBuf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Toast Movie (*.tmv)\0*.tmv\0All Files\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"tmv";
+    ofn.Flags = save ? OFN_OVERWRITEPROMPT : (OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST);
+    ofn.lpstrTitle = save ? L"Save Movie As" : L"Play Movie";
+    if (!(save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn))) return false;
+    path = fileBuf;
+    return true;
+}
+
+bool FinishMovie(HWND hwnd)
+{
+    while (movieDirty && !movie.empty())
+    {
+        int answer = ShowMsg("Save the movie you recorded?", "TAS", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (answer == IDCANCEL) return false;
+        if (answer == IDNO) break;
+
+        std::wstring path;
+        if (!MovieFileDialog(hwnd, true, path)) continue;
+        if (WriteMovieFile(path)) break;
+        ShowMsg("The movie could not be saved there. Try another place.", "TAS", MB_OK | MB_ICONERROR);
+    }
+    ClearMovie();
+    UpdateWindowTitle(hwnd);
+    return true;
+}
+
+static bool RestartForMovie(HWND hwnd)
+{
+    std::wstring path = loadedRom;
+    emuRunning = false;
+    return LoadRom(hwnd, path);
+}
+
+void RecordNewMovie(HWND hwnd)
+{
+    if (!romLoaded)
+    {
+        ShowMsg("Open a ROM first.", "TAS", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!FinishMovie(hwnd) || !RestartForMovie(hwnd)) return;
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    movieId = (u32)t.QuadPart ^ ((u32)time(nullptr) * 2654435761u);
+    movieRerecords = 0;
+    movie.clear();
+    StartMovie(MOVIE_RECORDING);
+    UpdateWindowTitle(hwnd);
+}
+
+void PlayMovie(HWND hwnd)
+{
+    if (!romLoaded)
+    {
+        ShowMsg("Open the movie's ROM first.", "TAS", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!FinishMovie(hwnd)) return;
+    std::wstring path;
+    if (!MovieFileDialog(hwnd, false, path)) return;
+
+    std::vector<MovieFrame> frames;
+    u32 id = 0, rerecords = 0;
+    const char* problem = ReadMovieFile(path, frames, id, rerecords);
+    if (problem)
+    {
+        ShowMsg(problem, "TAS", MB_OK | MB_ICONERROR);
+        return;
+    }
+    if (!RestartForMovie(hwnd)) return;
+    movie = frames;
+    movieId = id;
+    movieRerecords = rerecords;
+    StartMovie(MOVIE_PLAYING);
+    UpdateWindowTitle(hwnd);
+}
+
+void ContinueRecording(HWND hwnd)
+{
+    if (movieMode != MOVIE_PLAYING)
+    {
+        ShowMsg("Play a movie first, then use this at the point you want to record from.", "TAS", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    movieMode = MOVIE_RECORDING;
+    movie.resize(movieFrame);
+    movieRerecords++;
+    movieDirty = true;
+    UpdateWindowTitle(hwnd);
+}
+
+void FrameAdvance(HWND hwnd)
+{
+    if (!romLoaded) return;
+    if (emuRunning) emuRunning = false;
+    else
+    {
+        PollInput();
+        emuRunning = true;
+        RunOneFrame();
+        emuRunning = false;
+        PaintFrame(hwnd);
+    }
+    UpdateWindowTitle(hwnd);
+}
+
+static void SetSlowMotion(int index)
+{
+    slowDivider = 1 << index;
+    for (int i = 0; i < 4; i++)
+        CheckMenuItem(menuTas, ID_TAS_SPEED_BASE + i, MF_BYCOMMAND | (i == index ? MF_CHECKED : MF_UNCHECKED));
+}
+
 // main window
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -2375,7 +2778,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
         HDROP drop = (HDROP)wParam;
         wchar_t path[MAX_PATH];
-        if (DragQueryFileW(drop, 0, path, MAX_PATH))
+        if (DragQueryFileW(drop, 0, path, MAX_PATH) && FinishMovie(hwnd))
         {
             emuRunning = false;
             LoadRom(hwnd, path);
@@ -2385,10 +2788,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 
     case WM_KEYDOWN:
-    if (wParam == (WPARAM)hotKeys.Reset && romLoaded && (GetKeyState(VK_CONTROL) & 0x8000))
+    if (wParam == (WPARAM)hotKeys.FrameAdvance && !(GetKeyState(VK_CONTROL) & 0x8000))
     {
-        emuBus.Reset();
-        emuCpu.Reset();
+        FrameAdvance(hwnd);
+    }
+    else if (wParam == (WPARAM)hotKeys.Reset && romLoaded && (GetKeyState(VK_CONTROL) & 0x8000))
+    {
+        if (movieMode == MOVIE_RECORDING) movieReset = true;
+        else if (movieMode == MOVIE_NONE) ResetConsole();
+    }
+    else if (wParam == (WPARAM)hotKeys.Video && (GetKeyState(VK_CONTROL) & 0x8000))
+    {
+        OpenVideo(hwnd);
     }
     else if (wParam == (WPARAM)hotKeys.OpenRom && (GetKeyState(VK_CONTROL) & 0x8000))
     {
@@ -2417,6 +2828,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     else if (wParam == (WPARAM)hotKeys.PauseResume && romLoaded && (GetKeyState(VK_CONTROL) & 0x8000))
     {
         emuRunning = !emuRunning;
+        UpdateWindowTitle(hwnd);
     }
     return 0;
 
@@ -2427,6 +2839,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         else if (id == ID_INPUT_CONFIG) OpenInputConfig(hwnd);
         else if (id == ID_TOAST_CONFIG) OpenToastConfig(hwnd);
         else if (id == ID_OPTIONS) OpenOptions(hwnd);
+        else if (id == ID_VIDEO) OpenVideo(hwnd);
+        else if (id == ID_TAS_RECORD) RecordNewMovie(hwnd);
+        else if (id == ID_TAS_PLAY) PlayMovie(hwnd);
+        else if (id == ID_TAS_CONTINUE) ContinueRecording(hwnd);
+        else if (id == ID_TAS_STOP) FinishMovie(hwnd);
+        else if (id == ID_TAS_FRAME_ADVANCE) FrameAdvance(hwnd);
+        else if (id >= ID_TAS_SPEED_BASE && id < ID_TAS_SPEED_BASE + 4) SetSlowMotion(id - ID_TAS_SPEED_BASE);
         else if (id == ID_HEX_EDITOR) OpenHexEditor(hwnd);
         else if (id == ID_GAME_GENIE) OpenGameGenie(hwnd);
         else if (id == ID_SAVE_STATE_ZIP) SaveStateToZipDialog(hwnd);
@@ -2448,6 +2867,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         PaintFrame(hwnd);
         return 0;
     }
+
+    case WM_CLOSE:
+        if (FinishMovie(hwnd)) DestroyWindow(hwnd);
+        return 0;
 
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -2519,6 +2942,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     HMENU optionsMenu = CreatePopupMenu();
     menuPrefs = optionsMenu;
     AppendMenuW(optionsMenu, MF_STRING, ID_OPTIONS, L"Preferences...");
+    AppendMenuW(optionsMenu, MF_STRING, ID_VIDEO, L"Video...");
     AppendMenuW(menuBar, MF_POPUP, (UINT_PTR)optionsMenu, L"Options");
 
     HMENU toolsMenu = CreatePopupMenu();
@@ -2526,6 +2950,22 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     AppendMenuW(toolsMenu, MF_STRING, ID_HEX_EDITOR, L"Hex Editor...");
     AppendMenuW(toolsMenu, MF_STRING, ID_GAME_GENIE, L"Game Genie...");
     AppendMenuW(menuBar, MF_POPUP, (UINT_PTR)toolsMenu, L"Tools");
+
+    HMENU tasMenu = CreatePopupMenu();
+    menuTas = tasMenu;
+    AppendMenuW(tasMenu, MF_STRING, ID_TAS_RECORD, L"Record New Movie");
+    AppendMenuW(tasMenu, MF_STRING, ID_TAS_PLAY, L"Play Movie...");
+    AppendMenuW(tasMenu, MF_STRING, ID_TAS_CONTINUE, L"Continue Recording From Here");
+    AppendMenuW(tasMenu, MF_STRING, ID_TAS_STOP, L"Stop and Save Movie...");
+    AppendMenuW(tasMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(tasMenu, MF_STRING, ID_TAS_FRAME_ADVANCE, L"Frame Advance");
+    HMENU speedMenu = CreatePopupMenu();
+    AppendMenuW(speedMenu, MF_STRING | MF_CHECKED, ID_TAS_SPEED_BASE, L"Normal Speed");
+    AppendMenuW(speedMenu, MF_STRING, ID_TAS_SPEED_BASE + 1, L"1/2 Speed");
+    AppendMenuW(speedMenu, MF_STRING, ID_TAS_SPEED_BASE + 2, L"1/4 Speed");
+    AppendMenuW(speedMenu, MF_STRING, ID_TAS_SPEED_BASE + 3, L"1/8 Speed");
+    AppendMenuW(tasMenu, MF_POPUP, (UINT_PTR)speedMenu, L"Slow Motion");
+    AppendMenuW(menuBar, MF_POPUP, (UINT_PTR)tasMenu, L"TAS");
 
     RECT wr{ 0, 0, NES_W * winScale, NES_H * winScale };
     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, TRUE);
@@ -2566,6 +3006,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     QueryPerformanceCounter(&last);
     const double frameTime = 1.0 / 60.0;
 
+    typedef HRESULT(WINAPI* DwmFlushFn)(void);
+    HMODULE dwmLib = LoadLibraryW(L"dwmapi.dll");
+    DwmFlushFn pDwmFlush = dwmLib ? (DwmFlushFn)GetProcAddress(dwmLib, "DwmFlush") : nullptr;
+    DWORD lastRefreshCheck = 0;
+    bool useVsync = false;
+    int slowCount = 0;
+
     MSG msg{};
     bool quit = false;
     while (!quit)
@@ -2585,7 +3032,35 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
             continue;
         }
 
+        DWORD tick = GetTickCount();
+        if (tick - lastRefreshCheck > 1000)
+        {
+            lastRefreshCheck = tick;
+            HDC dc = GetDC(hwnd);
+            int hz = GetDeviceCaps(dc, VREFRESH);
+            ReleaseDC(hwnd, dc);
+            useVsync = pDwmFlush && hz >= 59 && hz <= 61;
+        }
+
         LARGE_INTEGER now;
+        if (useVsync && !IsIconic(hwnd) && pDwmFlush() == S_OK)
+        {
+            QueryPerformanceCounter(&now);
+            double sinceLast = (double)(now.QuadPart - last.QuadPart) / freq.QuadPart;
+            if (sinceLast >= frameTime * 0.5)
+            {
+                last = now;
+                if (++slowCount < slowDivider) continue;
+                slowCount = 0;
+                PollInput();
+                if (slowDivider == 1 && movieMode != MOVIE_RECORDING && sinceLast > frameTime * 1.5 && sinceLast < frameTime * 4.0) RunOneFrame();
+                RunOneFrame();
+                PaintFrame(hwnd);
+            }
+            else Sleep(1);
+            continue;
+        }
+
         QueryPerformanceCounter(&now);
         double elapsed = (double)(now.QuadPart - last.QuadPart) / freq.QuadPart;
 
@@ -2594,6 +3069,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
             if (elapsed > frameTime * 4.0) last = now;
             else last.QuadPart += (LONGLONG)(frameTime * freq.QuadPart);
 
+            if (++slowCount < slowDivider) continue;
+            slowCount = 0;
             PollInput();
             RunOneFrame();
             PaintFrame(hwnd);

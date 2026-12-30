@@ -19,7 +19,12 @@ public:
     void CpuWrite(u16 addr, u8 data);
 
     void Reset();
-    void Clock(); 
+    void Clock();
+    void BeginCpuCycle();
+    void EndCpuCycle();
+    bool DmaPending() const { return dmaInProgress; }
+    void RunOamDma();
+    void RunDmcDma(u16 addr);
     void SaveState(StateWriter& w) const;
     void LoadState(StateReader& r);
 
@@ -41,6 +46,9 @@ public:
     	bool hasCompare;
     };
     std::vector<GameGenieCode> gameGenie;
+
+    int dotsBeforeAccess = 2;
+    u8 openBus = 0;
 
 private:
     std::array<u8, 2048> ram{};
