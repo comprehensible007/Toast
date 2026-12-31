@@ -122,6 +122,11 @@ std::wstring KeyName(int vk)
 
     switch (vk)
     {
+    case VK_LBUTTON: return L"Left Click";
+    case VK_RBUTTON: return L"Right Click";
+    case VK_MBUTTON: return L"Middle Click";
+    case VK_XBUTTON1: return L"Mouse Back";
+    case VK_XBUTTON2: return L"Mouse Forward";
     case VK_BACK: return L"Backspace";
     case VK_TAB: return L"Tab";
     case VK_RETURN: return L"Enter";
@@ -194,6 +199,18 @@ std::wstring KeyName(int vk)
     wchar_t fallback[32];
     wsprintfW(fallback, L"Key 0x%02X", vk);
     return fallback;
+}
+
+int MouseButtonVk(UINT msg, WPARAM wParam)
+{
+    switch (msg)
+    {
+    case WM_LBUTTONDOWN: return VK_LBUTTON;
+    case WM_RBUTTONDOWN: return VK_RBUTTON;
+    case WM_MBUTTONDOWN: return VK_MBUTTON;
+    case WM_XBUTTONDOWN: return HIWORD(wParam) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2;
+    }
+    return 0;
 }
 
 // config file
@@ -409,7 +426,7 @@ static const wchar_t* hotkeyLabels[HOTKEY_COUNT] = {
 void RefreshToastRebindButtonText(HWND hwnd, int index)
 {
     HWND btn = GetDlgItem(hwnd, ID_TOAST_REBIND_BASE + index);
-    std::wstring text = hotListening == index ? L"Press a key..." : KeyName(*ToastBindingSlotOf(hotKeysTemp, index));
+    std::wstring text = hotListening == index ? L"Press key or click..." : KeyName(*ToastBindingSlotOf(hotKeysTemp, index));
     SetWindowTextW(btn, text.c_str());
 }
 
@@ -430,10 +447,36 @@ void RecomputeToastConflicts(HWND hwnd)
         InvalidateRect(GetDlgItem(hwnd, ID_TOAST_REBIND_BASE + i), nullptr, TRUE);
 }
 
+void FinishToastRebind(HWND hwnd, int vk)
+{
+    if (vk != VK_ESCAPE)
+    {
+        *ToastBindingSlotOf(hotKeysTemp, hotListening) = vk;
+        hotKeys = hotKeysTemp;
+        SaveToastBindings();
+        RebuildMenuAccelerators();
+    }
+
+    hotListening = -1;
+    for (int i = 0; i < HOTKEY_COUNT; i++)
+    {
+        EnableWindow(GetDlgItem(hwnd, ID_TOAST_REBIND_BASE + i), TRUE);
+        RefreshToastRebindButtonText(hwnd, i);
+    }
+    RecomputeToastConflicts(hwnd);
+}
+
 LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
     {
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+        if (hotListening >= 0) FinishToastRebind(hwnd, MouseButtonVk(msg, wParam));
+        return 0;
+
     case WM_CREATE:
     {
         hotCfgWnd = hwnd;
@@ -459,7 +502,12 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (id >= ID_TOAST_REBIND_BASE && id < ID_TOAST_REBIND_BASE + HOTKEY_COUNT)
         {
             hotListening = id - ID_TOAST_REBIND_BASE;
-            for (int i = 0; i < HOTKEY_COUNT; i++) RefreshToastRebindButtonText(hwnd, i);
+            SetFocus(hwnd);
+            for (int i = 0; i < HOTKEY_COUNT; i++)
+            {
+                EnableWindow(GetDlgItem(hwnd, ID_TOAST_REBIND_BASE + i), FALSE);
+                RefreshToastRebindButtonText(hwnd, i);
+            }
         }
         return 0;
     }
@@ -469,21 +517,10 @@ LRESULT CALLBACK ToastConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         {
             for (int vk = 0x08; vk <= 0xFE; vk++)
             {
-                if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON) continue;
                 if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;
                 if (!(GetAsyncKeyState(vk) & 0x8000)) continue;
 
-                if (vk != VK_ESCAPE)
-                {
-                    *ToastBindingSlotOf(hotKeysTemp, hotListening) = vk;
-                    hotKeys = hotKeysTemp;
-                    SaveToastBindings();
-                    RebuildMenuAccelerators();
-                }
-
-                hotListening = -1;
-                for (int i = 0; i < HOTKEY_COUNT; i++) RefreshToastRebindButtonText(hwnd, i);
-                RecomputeToastConflicts(hwnd);
+                FinishToastRebind(hwnd, vk);
                 break;
             }
         }
@@ -1309,9 +1346,41 @@ static bool ToastWindowIsFocused()
     return foreground != nullptr && foreground == mainWnd;
 }
 
+static bool mouseWasDown[7]{};
+static bool mouseHeld[7]{};
+
+static void PollMouse()
+{
+    POINT pt;
+    bool overGame = GetCursorPos(&pt) && WindowFromPoint(pt) == mainWnd
+        && SendMessageW(mainWnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y)) == HTCLIENT;
+    bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+
+    for (int vk = VK_LBUTTON; vk <= VK_XBUTTON2; vk++)
+    {
+        if (vk == VK_CANCEL) continue;
+        int real = vk;
+        if (swapped && vk == VK_LBUTTON) real = VK_RBUTTON;
+        if (swapped && vk == VK_RBUTTON) real = VK_LBUTTON;
+
+        bool down = (GetAsyncKeyState(real) & 0x8000) != 0;
+        if (!down) mouseHeld[vk] = false;
+        else if (!mouseWasDown[vk]) mouseHeld[vk] = overGame;
+        mouseWasDown[vk] = down;
+    }
+}
+
+static bool PadKeyDown(int vk)
+{
+    if (vk > 0 && vk <= VK_XBUTTON2 && vk != VK_CANCEL) return mouseHeld[vk];
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
 void PollInput()
 {
     if (!romLoaded) return;
+
+    PollMouse();
 
     if (!ToastWindowIsFocused())
     {
@@ -1323,14 +1392,14 @@ void PollInput()
     for (int p = 0; p < 2; p++)
     {
         u8 s = 0;
-        if (GetAsyncKeyState(padKeys[p].A) & 0x8000)      s |= 0x01;
-        if (GetAsyncKeyState(padKeys[p].B) & 0x8000)      s |= 0x02;
-        if (GetAsyncKeyState(padKeys[p].Select) & 0x8000) s |= 0x04;
-        if (GetAsyncKeyState(padKeys[p].Start) & 0x8000)  s |= 0x08;
-        if (GetAsyncKeyState(padKeys[p].Up) & 0x8000)     s |= 0x10;
-        if (GetAsyncKeyState(padKeys[p].Down) & 0x8000)   s |= 0x20;
-        if (GetAsyncKeyState(padKeys[p].Left) & 0x8000)   s |= 0x40;
-        if (GetAsyncKeyState(padKeys[p].Right) & 0x8000)  s |= 0x80;
+        if (PadKeyDown(padKeys[p].A))      s |= 0x01;
+        if (PadKeyDown(padKeys[p].B))      s |= 0x02;
+        if (PadKeyDown(padKeys[p].Select)) s |= 0x04;
+        if (PadKeyDown(padKeys[p].Start))  s |= 0x08;
+        if (PadKeyDown(padKeys[p].Up))     s |= 0x10;
+        if (PadKeyDown(padKeys[p].Down))   s |= 0x20;
+        if (PadKeyDown(padKeys[p].Left))   s |= 0x40;
+        if (PadKeyDown(padKeys[p].Right))  s |= 0x80;
         emuBus.controllerState[p] = s;
     }
 }
@@ -1427,7 +1496,7 @@ static const int ID_TIMER_KEYPOLL = 1;
 void RefreshRebindButtonText(HWND hwnd, int flatIndex)
 {
     HWND btn = GetDlgItem(hwnd, ID_REBIND_BASE + flatIndex);
-    std::wstring text = padListening == flatIndex ? L"Press a key..." : KeyName(*BindingSlot(padKeysTemp, flatIndex));
+    std::wstring text = padListening == flatIndex ? L"Press key or click..." : KeyName(*BindingSlot(padKeysTemp, flatIndex));
     SetWindowTextW(btn, text.c_str());
 }
 
@@ -1448,10 +1517,36 @@ void RecomputeInputConflicts(HWND hwnd)
         InvalidateRect(GetDlgItem(hwnd, ID_REBIND_BASE + i), nullptr, TRUE);
 }
 
+void FinishPadRebind(HWND hwnd, int vk)
+{
+    if (vk != VK_ESCAPE)
+    {
+        *BindingSlot(padKeysTemp, padListening) = vk;
+        padKeys[0] = padKeysTemp[0];
+        padKeys[1] = padKeysTemp[1];
+        SaveKeyBindings();
+    }
+
+    padListening = -1;
+    for (int i = 0; i < 16; i++)
+    {
+        EnableWindow(GetDlgItem(hwnd, ID_REBIND_BASE + i), TRUE);
+        RefreshRebindButtonText(hwnd, i);
+    }
+    RecomputeInputConflicts(hwnd);
+}
+
 LRESULT CALLBACK InputConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
     {
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+        if (padListening >= 0) FinishPadRebind(hwnd, MouseButtonVk(msg, wParam));
+        return 0;
+
     case WM_CREATE:
     {
         padKeysTemp[0] = padKeys[0];
@@ -1489,7 +1584,11 @@ LRESULT CALLBACK InputConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         {
             padListening = id - ID_REBIND_BASE;
             SetFocus(hwnd);
-            for (int i = 0; i < 16; i++) RefreshRebindButtonText(hwnd, i);
+            for (int i = 0; i < 16; i++)
+            {
+                EnableWindow(GetDlgItem(hwnd, ID_REBIND_BASE + i), FALSE);
+                RefreshRebindButtonText(hwnd, i);
+            }
         }
         return 0;
     }
@@ -1499,21 +1598,10 @@ LRESULT CALLBACK InputConfigWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         {
             for (int vk = 0x08; vk <= 0xFE; vk++)
             {
-                if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON) continue;
                 if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;
                 if (!(GetAsyncKeyState(vk) & 0x8000)) continue;
 
-                if (vk != VK_ESCAPE)
-                {
-                    *BindingSlot(padKeysTemp, padListening) = vk;
-                    padKeys[0] = padKeysTemp[0];
-                    padKeys[1] = padKeysTemp[1];
-                    SaveKeyBindings();
-                }
-
-                padListening = -1;
-                for (int i = 0; i < 16; i++) RefreshRebindButtonText(hwnd, i);
-                RecomputeInputConflicts(hwnd);
+                FinishPadRebind(hwnd, vk);
                 break;
             }
         }
@@ -2787,6 +2875,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_XBUTTONDOWN:
+        wParam = MouseButtonVk(msg, wParam);
     case WM_KEYDOWN:
     if (wParam == (WPARAM)hotKeys.FrameAdvance && !(GetKeyState(VK_CONTROL) & 0x8000))
     {
